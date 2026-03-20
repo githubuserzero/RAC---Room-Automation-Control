@@ -2023,6 +2023,7 @@ function render()
         get_hash_data()
         get_sensordata()
         check_warning()
+        read_filter()
         render_main_view()
     elseif view == "devices" then
         get_hash_data()
