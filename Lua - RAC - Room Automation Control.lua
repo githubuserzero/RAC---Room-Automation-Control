@@ -2105,21 +2105,19 @@ function render()
     
     checkbuttons()
 
+    -- Keep automation active on every tab, not only where specific widgets are rendered.
+    get_hash_data()
+    get_sensordata()
+    check_warning()
+    read_filter()
+    read_aircon()
+    read_vents()
+
     if view == "main" then
-        get_hash_data()
-        get_sensordata()
-        check_warning()
-        read_filter()
         render_main_view()
     elseif view == "devices" then
-        get_hash_data()
-        get_sensordata()
-        read_aircon()
-        read_filter()
-        read_vents()
         render_device_view()
     elseif view == "settings" then
-        get_hash_data()
         render_settings_view()
     end
     render_footer()
