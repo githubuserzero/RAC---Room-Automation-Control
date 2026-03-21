@@ -152,6 +152,41 @@ local warning_light_prefabs = {
 }
 local currenttime = 0
 
+ui_needs_rebuild = {
+    main = true,
+    devices = true,
+    settings = true,
+}
+last_rendered_view = nil
+ui_handles = {
+    main = {},
+    devices = {},
+    settings = {},
+}
+
+function remember_ui_handle(view_name, id, handle)
+    if ui_handles[view_name] == nil then
+        ui_handles[view_name] = {}
+    end
+    ui_handles[view_name][id] = handle
+end
+
+function set_ui_props(view_name, id, props)
+    local bucket = ui_handles[view_name]
+    if bucket == nil then return end
+    local handle = bucket[id]
+    if handle == nil then return end
+    handle:set_props(props)
+end
+
+function set_ui_style(view_name, id, style)
+    local bucket = ui_handles[view_name]
+    if bucket == nil then return end
+    local handle = bucket[id]
+    if handle == nil then return end
+    handle:set_style(style)
+end
+
 -- =============== MEM Functions ===============
 local function write(address, value)
     mem_write(address, value)
@@ -860,20 +895,20 @@ local function render_main_view()
         rect = { unit = "px", x = 20, y = content_y + 35, w = 25, h = 25 },
         props = { name = ss.ui.icons.gas.Oxygen, icon_type = "gas" },
     })
-    s:element({
+    remember_ui_handle("main", "o2_bar", s:element({
         id = "o2_bar",
         type = "progress",
         rect = { unit = "px", x = 47, y = content_y + 35, w = 195, h = 25 },
         props = { value = tostring(oxygen_level), max = "100" },
         style = { bg = "#222222", fill = "#eae4db" }
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "o2_pct", s:element({
         id = "o2_pct",
         type = "label",
         rect = { unit = "px", x = 250, y = content_y + 35, w = 60, h = 25 },
         props = { text = string.format("%.1f%%", oxygen_level) },
         style = { font_size = 14, color = oxygen_level > 25 and "#33ff3d" or "#ff0000", align = "left" }
-    })
+    }))
     -- Nitrogen
     s:element({
         id = "n2_icon",
@@ -881,20 +916,20 @@ local function render_main_view()
         rect = { unit = "px", x = 20, y = content_y + 65, w = 25, h = 25 },
         props = { name = ss.ui.icons.gas.Nitrogen, icon_type = "gas" },
     })
-    s:element({
+    remember_ui_handle("main", "n2_bar", s:element({
         id = "n2_bar",
         type = "progress",
         rect = { unit = "px", x = 47, y = content_y + 65, w = 195, h = 25 },
         props = { value = tostring(nitrogen_level), max = "100" },
         style = { bg = "#222222", fill = "#6200c3" }
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "n2_pct", s:element({
         id = "n2_pct",
         type = "label",
         rect = { unit = "px", x = 250, y = content_y + 65, w = 60, h = 25 },
         props = { text = string.format("%.1f%%", nitrogen_level) },
         style = { font_size = 14, color = nitrogen_level > 50 and "#33ff3d" or "#ff0000", align = "left" }
-    })
+    }))
     -- CarbonDioxide
     s:element({
         id = "co2_icon",
@@ -903,155 +938,155 @@ local function render_main_view()
         props = { name = ss.ui.icons.gas.CarbonDioxide, icon_type = "gas" },
         style = { tint = "#686868" }
     })
-    s:element({
+    remember_ui_handle("main", "co2_bar", s:element({
         id = "co2_bar",
         type = "progress",
         rect = { unit = "px", x = 47, y = content_y + 95, w = 195, h = 25 },
         props = { value = tostring(carbon_dioxide_level), max = "100" },
         style = { bg = "#222222", fill = "#686868" }
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "co2_pct", s:element({
         id = "co2_pct",
         type = "label",
         rect = { unit = "px", x = 250, y = content_y + 95, w = 60, h = 25 },
         props = { text = string.format("%.1f%%", carbon_dioxide_level) },
         style = { font_size = 14, color = carbon_dioxide_level < 5 and "#33ff3d" or "#ff0000", align = "left" }
-    })
+    }))
 
     -- Nitrous Warning
-    s:element({
+    remember_ui_handle("main", "no2_icon", s:element({
         id = "no2_icon",
         type = "icon",
         rect = { unit = "px", x = 25, y = content_y + 125, w = 15, h = 15 },
         props = { name = ss.ui.icons.gas.NitrousOxide, icon_type = "gas", visible = no2_visible },
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "no2_warning", s:element({
         id = "no2_warning",
         type = "label",
         rect = { unit = "px", x = 50, y = content_y + 120, w = 250, h = 25 },
         props = { text = "WARNING! - NitrousOxide Detected", visible = no2_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
-    })
+    }))
     -- Pollutant warning 
-    s:element({
+    remember_ui_handle("main", "pol_icon", s:element({
         id = "pol_icon",
         type = "icon",
         rect = { unit = "px", x = 25, y = content_y + 145, w = 15, h = 15 },
         props = { name = ss.ui.icons.gas.Pollutant, icon_type = "gas", visible = pol_visible },
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "pol_warning", s:element({
         id = "pol_warning",
         type = "label",
         rect = { unit = "px", x = 50, y = content_y + 140, w = 250, h = 25 },
         props = { text = "WARNING! - Pollutant Detected", visible = pol_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
-    })
+    }))
     
     -- Methane warning 
-    s:element({
+    remember_ui_handle("main", "ch4_icon", s:element({
         id = "ch4_icon",
         type = "icon",
         rect = { unit = "px", x = 25, y = content_y + 165, w = 15, h = 15 },
         props = { name = ss.ui.icons.gas.Methane, icon_type = "gas", visible = methane_visible },
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "ch4_warning", s:element({
         id = "ch4_warning",
         type = "label",
         rect = { unit = "px", x = 50, y = content_y + 160, w = 250, h = 25 },
         props = { text = "WARNING! - Methane Detected", visible = methane_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
-    })
+    }))
     
     -- Hydrogen warning 
-    s:element({
+    remember_ui_handle("main", "h2_icon", s:element({
         id = "h2_icon",
         type = "icon",
         rect = { unit = "px", x = 25, y = content_y + 185, w = 15, h = 15 },
         props = { name = ss.ui.icons.gas.Hydrogen, icon_type = "gas", visible = h2_visible },
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "h2_warning", s:element({
         id = "h2_warning",
         type = "label",
         rect = { unit = "px", x = 50, y = content_y + 180, w = 250, h = 25 },
         props = { text = "WARNING! - Hydrogen Detected", visible = h2_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
-    })
+    }))
     
     -- Hydrazine warning 
-    s:element({
+    remember_ui_handle("main", "n2h4_icon", s:element({
         id = "n2h4_icon",
         type = "icon",
         rect = { unit = "px", x = 25, y = content_y + 205, w = 15, h = 15 },
         props = { name = ss.ui.icons.gas.Hydrazine, icon_type = "gas", visible = n2h4_visible },
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "n2h4_warning", s:element({
         id = "n2h4_warning",
         type = "label",
         rect = { unit = "px", x = 50, y = content_y + 200, w = 250, h = 25 },
         props = { text = "WARNING! - Hydrazine Detected", visible = n2h4_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
-    })
+    }))
     
     -- Helium warning 
-    s:element({
+    remember_ui_handle("main", "he_icon", s:element({
         id = "he_icon",
         type = "icon",
         rect = { unit = "px", x = 25, y = content_y + 225, w = 15, h = 15 },
         props = { name = ss.ui.icons.gas.Helium, icon_type = "gas", visible = he_visible },
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "he_warning", s:element({
         id = "he_warning",
         type = "label",
         rect = { unit = "px", x = 50, y = content_y + 220, w = 250, h = 25 },
         props = { text = "WARNING! - Helium Detected", visible = he_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
-    })
+    }))
     
     -- Ozone warning 
-    s:element({
+    remember_ui_handle("main", "o3_icon", s:element({
         id = "o3_icon",
         type = "icon",
         rect = { unit = "px", x = 25, y = content_y + 245, w = 15, h = 15 },
         props = { name = ss.ui.icons.gas.Ozone, icon_type = "gas", visible = ozone_visible },
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "o3_warning", s:element({
         id = "o3_warning",
         type = "label",
         rect = { unit = "px", x = 50, y = content_y + 240, w = 250, h = 25 },
         props = { text = "WARNING! - Ozone Detected", visible = ozone_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
-    })
+    }))
     
     -- Silanol warning 
-    s:element({
+    remember_ui_handle("main", "sil_icon", s:element({
         id = "sil_icon",
         type = "icon",
         rect = { unit = "px", x = 25, y = content_y + 265, w = 15, h = 15 },
         props = { name = ss.ui.icons.gas.Silanol, icon_type = "gas", visible = sil_visible },
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "sil_warning", s:element({
         id = "sil_warning",
         type = "label",
         rect = { unit = "px", x = 50, y = content_y + 260, w = 250, h = 25 },
         props = { text = "WARNING! - Silanol Detected", visible = sil_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
-    })
+    }))
     
     
     -- Hydrochloric Acid warning 
-    s:element({
+    remember_ui_handle("main", "hcl_icon", s:element({
         id = "hcl_icon",
         type = "icon",
         rect = { unit = "px", x = 25, y = content_y + 285, w = 15, h = 15 },
         props = { name = ss.ui.icons.gas.HydrochloricAcid, icon_type = "gas", visible = hcl_visible },
-    })
-    s:element({
+    }))
+    remember_ui_handle("main", "hcl_warning", s:element({
         id = "hcl_warning",
         type = "label",
         rect = { unit = "px", x = 50, y = content_y + 280, w = 350, h = 25 },
         props = { text = "WARNING! - Hydrochloric Acid Detected", visible = hcl_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
-    })
+    }))
 
 
     -- Right column - Room Temp
@@ -1063,12 +1098,12 @@ local function render_main_view()
         style = { bg = "#1A1A2E" }
     })
     -- Border around temp panel
-    s:element({
+    remember_ui_handle("main", "temp_border", s:element({
         id = "temp_border",
         type = "border",
         rect = { unit = "px", x = right_x, y = content_y + 20, w = 140, h = 110 },
         style = { color = tempcolor(temp_room_raw), thickness = 1 }
-    })
+    }))
     s:element({
         id = "temp_label",
         type = "label",
@@ -1076,13 +1111,13 @@ local function render_main_view()
         props = { text = "ROOM TEMP" },
         style = { font_size = 11, color = "#666666", align = "center" }
     })
-    s:element({
+    remember_ui_handle("main", "temp_value", s:element({
         id = "temp_value",
         type = "label",
         rect = { unit = "px", x = right_x + 5, y = content_y + 55, w = 130, h = 50 },
         props = { text = fmt(temp_room) .. " °C" },
         style = { font_size = 28, color = tempcolor(temp_room_raw), align = "center" }
-    })
+    }))
     -- Pressure panel
     s:element({
         id = "press_panel",
@@ -1091,12 +1126,12 @@ local function render_main_view()
         style = { bg = "#1A1A2E" }
     })
     -- Border around pressure panel
-    s:element({
+    remember_ui_handle("main", "press_border", s:element({
         id = "press_border",
         type = "border",
         rect = { unit = "px", x = right_x, y = content_y + 150, w = 140, h = 110 },
         style = { color = pressc(get_press), thickness = 1 }
-    })
+    }))
     s:element({
         id = "press_label",
         type = "label",
@@ -1104,13 +1139,59 @@ local function render_main_view()
         props = { text = "ROOM PRESS" },
         style = { font_size = 11, color = "#666666", align = "center" }
     })
-    s:element({
+    remember_ui_handle("main", "press_value", s:element({
         id = "press_value",
         type = "label",
         rect = { unit = "px", x = right_x + 5, y = content_y + 185, w = 130, h = 50 },
         props = { text = fmt(press_room) .. " kPa" },
         style = { font_size = 28, color = pressc(get_press), align = "center" }
-    })
+    }))
+end
+
+function update_main_view()
+    get_hash_data()
+    get_sensordata()
+    check_warning()
+    read_filter()
+
+    set_ui_props("main", "o2_bar", { value = tostring(oxygen_level), max = "100" })
+    set_ui_props("main", "o2_pct", { text = string.format("%.1f%%", oxygen_level) })
+    set_ui_style("main", "o2_pct", { color = oxygen_level > 25 and "#33ff3d" or "#ff0000" })
+
+    set_ui_props("main", "n2_bar", { value = tostring(nitrogen_level), max = "100" })
+    set_ui_props("main", "n2_pct", { text = string.format("%.1f%%", nitrogen_level) })
+    set_ui_style("main", "n2_pct", { color = nitrogen_level > 50 and "#33ff3d" or "#ff0000" })
+
+    set_ui_props("main", "co2_bar", { value = tostring(carbon_dioxide_level), max = "100" })
+    set_ui_props("main", "co2_pct", { text = string.format("%.1f%%", carbon_dioxide_level) })
+    set_ui_style("main", "co2_pct", { color = carbon_dioxide_level < 5 and "#33ff3d" or "#ff0000" })
+
+    set_ui_props("main", "no2_icon", { visible = no2_visible })
+    set_ui_props("main", "no2_warning", { visible = no2_visible })
+    set_ui_props("main", "pol_icon", { visible = pol_visible })
+    set_ui_props("main", "pol_warning", { visible = pol_visible })
+    set_ui_props("main", "ch4_icon", { visible = methane_visible })
+    set_ui_props("main", "ch4_warning", { visible = methane_visible })
+    set_ui_props("main", "h2_icon", { visible = h2_visible })
+    set_ui_props("main", "h2_warning", { visible = h2_visible })
+    set_ui_props("main", "n2h4_icon", { visible = n2h4_visible })
+    set_ui_props("main", "n2h4_warning", { visible = n2h4_visible })
+    set_ui_props("main", "he_icon", { visible = he_visible })
+    set_ui_props("main", "he_warning", { visible = he_visible })
+    set_ui_props("main", "o3_icon", { visible = ozone_visible })
+    set_ui_props("main", "o3_warning", { visible = ozone_visible })
+    set_ui_props("main", "sil_icon", { visible = sil_visible })
+    set_ui_props("main", "sil_warning", { visible = sil_visible })
+    set_ui_props("main", "hcl_icon", { visible = hcl_visible })
+    set_ui_props("main", "hcl_warning", { visible = hcl_visible })
+
+    set_ui_style("main", "temp_border", { color = tempcolor(temp_room_raw), thickness = 1 })
+    set_ui_props("main", "temp_value", { text = fmt(temp_room) .. " °C" })
+    set_ui_style("main", "temp_value", { color = tempcolor(temp_room_raw) })
+
+    set_ui_style("main", "press_border", { color = pressc(get_press), thickness = 1 })
+    set_ui_props("main", "press_value", { text = fmt(press_room) .. " kPa" })
+    set_ui_style("main", "press_value", { color = pressc(get_press) })
 end
 
 local function render_device_view()
@@ -1979,20 +2060,25 @@ local function render_footer()
         rect = { unit = "px", x = right_x, y = content_y, w = 450, h = 20 },
         style = { bg = "#1A1A2E" }
     })
-    s:element({
+    remember_ui_handle(view, "footer_left", s:element({
         id = "footer_left",
         type = "label",
         rect = { unit = "px", x = right_x + 20, y = content_y, w = 130, h = 20 },
         props = { text = string.format("Tick %.0f | ELAPSED %dh %02dm", elapsed, gtH, gtM) },
         style = { font_size = 8, color = "#94A3B8", align = "left" }
-    })
-    s:element({
+    }))
+    remember_ui_handle(view, "footer_right", s:element({
         id = "footer_right",
         type = "label",
         rect = { unit = "px", x = right_x + 370, y = content_y, w = 200, h = 20 },
         props = { text = "Current Time: " .. currenttime},
         style = { font_size = 8, color = "#94A3B8", align = "left" }
-    })
+    }))
+end
+
+function update_footer()
+    set_ui_props(view, "footer_left", { text = string.format("Tick %.0f | ELAPSED %dh %02dm", elapsed, gtH, gtM) })
+    set_ui_props(view, "footer_right", { text = "Current Time: " .. currenttime })
 end
 
 -- =============== Render UI ===============
