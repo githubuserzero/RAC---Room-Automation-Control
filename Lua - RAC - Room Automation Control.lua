@@ -4,6 +4,7 @@
 -- AirCon & Filtration automation for powersaving
 -- Vent settings overview for mode/pressure
 -- easy setup through dropdowns to choose devices
+-- 30.03.2026 - added light version of LC - Light Control  
 
 local surfaces = {
     main = ss.ui.surface("main"),
@@ -109,6 +110,15 @@ local MEM_NAMEHASH_SENSOR = 33
 local MEM_PREFAB_LIGHTS = 34
 local MEM_NAMEHASH_LIGHTS = 35
 
+-- Light Automation Persistent Memory (Starting at 100)
+local MEM_LIGHT_BASE = 100 -- 100-139 for 20 Light Prefab/Namehash pairs
+local MEM_OCCUPANCY_PREFAB = 140
+local MEM_OCCUPANCY_NAMEHASH = 141
+local MEM_LIGHT_DELAY_ON = 142
+local MEM_LIGHT_DELAY_OFF = 143
+local MEM_LIGHT_ROW_DELAY = 144
+local MEM_LIGHT_MODE = 145 -- 0: Random, 1: Ascending, 2: Descending
+
 local settings_dropdown_selected = {
     sensor = 0,
     lights = 0,
@@ -125,6 +135,23 @@ local settings_dropdown_open = {
     vent2 = "false",
     aircon = "false",
     filter = "false",
+    occupancy = "false",
+}
+
+-- Light Settings Tab Logic
+local settings_active_tab = "devices" -- devices, light1, light2, light_config
+for i = 1, 20 do
+    settings_dropdown_open["light" .. i] = "false"
+end
+
+-- Light Automation State
+local L_STATE = { IDLE = 0, WAIT_ON = 1, LIGHTING_ON = 2, ACTIVE = 3, WAIT_OFF = 4, LIGHTING_OFF = 5 }
+local light_auto = {
+    state = L_STATE.IDLE,
+    timer = 0,
+    sequence = {},
+    seq_index = 0,
+    last_sensor_val = 0,
 }
 
 local aircon_prefabs = {
@@ -149,6 +176,29 @@ local sensor_prefabs = {
 
 local warning_light_prefabs = {
     [hash("StructureFlashingLight")] = true,
+}
+
+local light_prefabs = {
+    [hash("StructureSpotlight")] = true,
+    [hash("StructureWallLight")] = true,
+    [hash("StructureDiode")] = true,
+    [hash("StructureLightLong")] = true,
+    [hash("StructureLightLongAngled")] = true,
+    [hash("StructureLightLongWide")] = true,
+    [hash("StructureDiodeSlide")] = true,
+    [hash("StructureWallLightBattery")] = true,
+    [hash("StructureLightRound")] = true,
+    [hash("StructureLightRoundAngled")] = true,
+    [hash("StructureLightRoundSmall")] = true,
+    [hash("StructureGlowLight")] = true,
+    [hash("StructureGlowLight2")] = true,
+    [hash("StructureGlowLightSmall")] = true,
+    [hash("StructureGrowLight")] = true,
+    [hash("StructureGrowlightLarge")] = true,
+}
+
+local occupancy_sensor_prefabs = {
+    [hash("StructureOccupancySensor")] = true,
 }
 local currenttime = 0
 
@@ -813,6 +863,138 @@ local function read_vents()
     end
 
     return vent1_setting_current_internal, vent1_setting_current_external, vent1_setting_current_mode, vent1_setting_current_state, vent1_button_visible_off, vent1_button_visible_on, vent1_color, vent1_button_visible_auto, vent2_setting_current_internal, vent2_setting_current_external, vent2_setting_current_mode, vent2_setting_current_state, vent2_button_visible_off, vent2_button_visible_on, vent2_color, vent2_button_visible_auto
+end
+
+-- =============== Light Automation Logic ===============
+local function get_configured_light_indices()
+    local indices = {}
+    for i = 1, 20 do
+        local mem_p = MEM_LIGHT_BASE + (i - 1) * 2
+        local mem_n = mem_p + 1
+        if has_hash_pair(read(mem_p), read(mem_n)) then
+            table.insert(indices, i)
+        end
+    end
+    return indices
+end
+
+local function shuffle(t)
+    local n = #t
+    while n > 1 do
+        local k = math.random(n)
+        t[n], t[k] = t[k], t[n]
+        n = n - 1
+    end
+    return t
+end
+
+local function generate_light_sequence(mode, indices)
+    if mode == 0 then -- Random
+        return shuffle(indices)
+    elseif mode == 1 then -- Ascending
+        table.sort(indices)
+        return indices
+    elseif mode == 2 then -- Descending
+        table.sort(indices, function(a, b) return a > b end)
+        return indices
+    end
+    return indices
+end
+
+local function set_light_index_state(idx, state)
+    local mem_p = MEM_LIGHT_BASE + (idx - 1) * 2
+    local mem_n = mem_p + 1
+    set_named_on(read(mem_p), read(mem_n), state)
+end
+
+local function run_light_automation()
+    local occ_p, occ_n = selected_hash_pair(MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)
+    if occ_p == nil or occ_n == nil then return end
+
+    -- Throttled sensor check (every 5 ticks)
+    if tick % 5 == 0 then
+        light_auto.last_sensor_val = (batch_read_name(occ_p, occ_n, LT.Activate, LBM.Average) or 0)
+    end
+    local current_occ = light_auto.last_sensor_val > 0
+
+    -- State Transitions
+    if light_auto.state == L_STATE.IDLE then
+        if current_occ then
+            light_auto.state = L_STATE.WAIT_ON
+            light_auto.timer = read(MEM_LIGHT_DELAY_ON)
+            log_action("Lights: WaitOn started (" .. light_auto.timer .. " ticks)")
+        end
+    elseif light_auto.state == L_STATE.WAIT_ON then
+        if not current_occ then
+            light_auto.state = L_STATE.IDLE
+            log_action("Lights: WaitOn cancelled (no occupancy)")
+        else
+            light_auto.timer = light_auto.timer - 1
+            if light_auto.timer <= 0 then
+                local indices = get_configured_light_indices()
+                if #indices > 0 then
+                    light_auto.sequence = generate_light_sequence(read(MEM_LIGHT_MODE), indices)
+                    light_auto.seq_index = 1
+                    light_auto.timer = 0
+                    light_auto.state = L_STATE.LIGHTING_ON
+                    log_action("Lights: LightingOn sequence started")
+                else
+                    light_auto.state = L_STATE.ACTIVE
+                end
+            end
+        end
+    elseif light_auto.state == L_STATE.LIGHTING_ON then
+        if light_auto.timer <= 0 then
+            local idx = light_auto.sequence[light_auto.seq_index]
+            set_light_index_state(idx, 1)
+            light_auto.seq_index = light_auto.seq_index + 1
+            light_auto.timer = read(MEM_LIGHT_ROW_DELAY)
+            if light_auto.seq_index > #light_auto.sequence then
+                light_auto.state = L_STATE.ACTIVE
+                log_action("Lights: LightingOn complete")
+            end
+        else
+            light_auto.timer = light_auto.timer - 1
+        end
+    elseif light_auto.state == L_STATE.ACTIVE then
+        if not current_occ then
+            light_auto.state = L_STATE.WAIT_OFF
+            light_auto.timer = read(MEM_LIGHT_DELAY_OFF)
+            log_action("Lights: WaitOff started (" .. light_auto.timer .. " ticks)")
+        end
+    elseif light_auto.state == L_STATE.WAIT_OFF then
+        if current_occ then
+            light_auto.state = L_STATE.ACTIVE
+            log_action("Lights: WaitOff cancelled (occupancy detected)")
+        else
+            light_auto.timer = light_auto.timer - 1
+            if light_auto.timer <= 0 then
+                local indices = get_configured_light_indices()
+                if #indices > 0 then
+                    light_auto.sequence = generate_light_sequence(read(MEM_LIGHT_MODE), indices)
+                    light_auto.seq_index = 1
+                    light_auto.timer = 0
+                    light_auto.state = L_STATE.LIGHTING_OFF
+                    log_action("Lights: LightingOff sequence started")
+                else
+                    light_auto.state = L_STATE.IDLE
+                end
+            end
+        end
+    elseif light_auto.state == L_STATE.LIGHTING_OFF then
+        if light_auto.timer <= 0 then
+            local idx = light_auto.sequence[light_auto.seq_index]
+            set_light_index_state(idx, 0)
+            light_auto.seq_index = light_auto.seq_index + 1
+            light_auto.timer = read(MEM_LIGHT_ROW_DELAY)
+            if light_auto.seq_index > #light_auto.sequence then
+                light_auto.state = L_STATE.IDLE
+                log_action("Lights: LightingOff complete")
+            end
+        else
+            light_auto.timer = light_auto.timer - 1
+        end
+    end
 end
 
 -- =============== UI Rendering ===============
@@ -1824,15 +2006,45 @@ local function render_device_view()
 end
 
 local function render_settings_view()
-    local status_h = 20
-    local scroll_h = H - 120 - status_h - 10
-    local content_h = 375
-    local scroll = s:element({
-        id = "settings_scroll",
-        type = "scrollview",
-        rect = { unit = "px", x = 10, y = 110, w = W - 20, h = scroll_h },
-        props = { content_height = tostring(content_h) },
-        style = { bg = "#0A0A15", scrollbar_bg = "#1A1A2E", scrollbar_handle = "#6844aa" }
+    -- Subtab Navigation
+    local tab_w = (W - 20) / 4
+    local tab_x = 10
+    local tab_y = 85
+    local tabs = {
+        { id = "devices", label = "Devices" },
+        { id = "light1", label = "Light I" },
+        { id = "light2", label = "Light II" },
+        { id = "light_config", label = "Light Config" }
+    }
+
+    for i, tab in ipairs(tabs) do
+        local is_active = settings_active_tab == tab.id
+        s:element({
+            id = "set_tab_" .. tab.id .. "_bg",
+            type = "panel",
+            rect = { unit = "px", x = tab_x + (i - 1) * tab_w, y = tab_y, w = tab_w - 2, h = 25 },
+            style = { bg = is_active and "#4C1D95" or "#1F2937", gradient = is_active and "#6D28D9" or "#374151", gradient_dir = "vertical" }
+        })
+        s:element({
+            id = "set_tab_" .. tab.id,
+            type = "button",
+            rect = { unit = "px", x = tab_x + (i - 1) * tab_w + 1, y = tab_y + 1, w = tab_w - 4, h = 23 },
+            props = { text = tab.label },
+            style = { bg = "transparent", text = is_active and "#FFFFFF" or "#9CA3AF", font_size = 10 },
+            on_click = function()
+                settings_active_tab = tab.id
+                render()
+            end
+        })
+    end
+
+    local content_y = tab_y + 35
+    local panel_w, panel_h = W - 20, H - content_y - 25
+    s:element({
+        id = "settings_content_panel",
+        type = "panel",
+        rect = { unit = "px", x = 10, y = content_y, w = panel_w, h = panel_h },
+        style = { bg = "#0F172A" }
     })
 
     local function build_device_options(predicate)
@@ -1913,140 +2125,246 @@ local function render_settings_view()
         { id = "cfg_filter", key = "filter", label = "Filtration", mem_prefab = MEM_PREFAB_FILTER, mem_namehash = MEM_NAMEHASH_FILTER, filter = filtration_filter },
     }
 
-    scroll:element({
-        id = "settings_devices_title",
-        type = "label",
-        rect = { unit = "px", x = 10, y = 10, w = 220, h = 20 },
-        props = { text = "Device Selection" },
-        style = { font_size = 13, color = "#00FFAA", align = "left" }
-    })
-    scroll:element({
-        id = "settings_devices_note",
-        type = "label",
-        rect = { unit = "px", x = 10, y = 28, w = 420, h = 18 },
-        props = { text = "Select each named device here. No selection = no read/write for that system." },
-        style = { font_size = 10, color = "#888888", align = "left" }
-    })
-
-    local label_x = 10
-    local dropdown_x = 140
-    local dropdown_w = 230
-    local row_h = 30
-    local y = 54
-
-    for i, def in ipairs(dropdown_defs) do
-        local row_y = y + (i - 1) * row_h
-        local options, candidates = build_device_options(def.filter)
-        local selected_index = selected_index_from_saved(candidates, def.mem_prefab, def.mem_namehash)
-        settings_dropdown_selected[def.key] = selected_index
-
-        scroll:element({
-            id = def.id .. "_label",
+    if settings_active_tab == "devices" then
+        s:element({
+            id = "settings_devices_title",
             type = "label",
-            rect = { unit = "px", x = label_x, y = row_y + 4, w = 120, h = 20 },
-            props = { text = def.label },
-            style = { font_size = 12, color = "#94A3B8", align = "left" }
+            rect = { unit = "px", x = 20, y = content_y + 10, w = 220, h = 20 },
+            props = { text = "Device Selection" },
+            style = { font_size = 12, color = "#22D3EE", align = "left" }
         })
 
-        scroll:element({
-            id = def.id .. "_dropdown",
+        local label_x = 20
+        local dropdown_x = 130
+        local dropdown_w = 230
+        local row_h = 28
+        local y_start = content_y + 35
+
+        for i, def in ipairs(dropdown_defs) do
+            local row_y = y_start + (i - 1) * row_h
+            local options, candidates = build_device_options(def.filter)
+            local selected_index = selected_index_from_saved(candidates, def.mem_prefab, def.mem_namehash)
+            settings_dropdown_selected[def.key] = selected_index
+
+            s:element({
+                id = def.id .. "_label",
+                type = "label",
+                rect = { unit = "px", x = label_x, y = row_y + 4, w = 120, h = 18 },
+                props = { text = def.label },
+                style = { font_size = 10, color = "#94A3B8", align = "left" }
+            })
+
+            s:element({
+                id = def.id .. "_dropdown",
+                type = "select",
+                rect = { unit = "px", x = dropdown_x, y = row_y, w = dropdown_w, h = 20 },
+                props = {
+                    options = table.concat(options, "|"),
+                    selected = settings_dropdown_selected[def.key],
+                    open = settings_dropdown_open[def.key],
+                },
+                on_toggle = function()
+                    settings_dropdown_open[def.key] = settings_dropdown_open[def.key] == "true" and "false" or "true"
+                    render()
+                end,
+                on_change = function(option_index)
+                    settings_dropdown_selected[def.key] = tonumber(option_index) or 0
+                    write_selected_device(settings_dropdown_selected[def.key], candidates, def.mem_prefab, def.mem_namehash)
+                    settings_dropdown_open[def.key] = "false"
+                    render()
+                end
+            })
+        end
+
+        local toggle_y = y_start + (#dropdown_defs * row_h) + 10
+        -- Alerts Toggle
+        s:element({ id = "sound_label_btn", type = "label", rect = { unit = "px", x = 20, y = toggle_y, w = 100, h = 20 }, props = { text = "Alerts" }, style = { font_size = 10, color = "#94A3B8" } })
+        s:element({
+            id = "sound_toggle", type = "toggle", rect = { unit = "px", x = 110, y = toggle_y, w = 50, h = 20 }, props = { value = soundvalue and "true" or "false" },
+            on_click = function()
+                soundvalue = not soundvalue
+                write(MEM_SOUNDS, soundvalue and 1 or 0)
+                if not soundvalue then ss.stop_all_sounds() end
+                render()
+            end
+        })
+
+        -- Flashlights Toggle
+        s:element({ id = "flash_label_btn", type = "label", rect = { unit = "px", x = 200, y = toggle_y, w = 100, h = 20 }, props = { text = "Flashlights" }, style = { font_size = 10, color = "#94A3B8" } })
+        s:element({
+            id = "flash_toggle", type = "toggle", rect = { unit = "px", x = 290, y = toggle_y, w = 50, h = 20 }, props = { value = lightvalue and "true" or "false" },
+            on_click = function()
+                lightvalue = not lightvalue
+                write(MEM_WARNING_LIGHTS, lightvalue and 1 or 0)
+                if not lightvalue then set_warning_lights(0) end
+                render()
+            end
+        })
+
+    elseif settings_active_tab == "light1" or settings_active_tab == "light2" then
+        local start_idx = settings_active_tab == "light1" and 1 or 11
+        local end_idx = start_idx + 9
+        
+        s:element({
+            id = "settings_lights_title",
+            type = "label",
+            rect = { unit = "px", x = 20, y = content_y + 10, w = 220, h = 20 },
+            props = { text = "Configure " .. (settings_active_tab == "light1" and "Lights 1-10" or "Lights 11-20") },
+            style = { font_size = 12, color = "#A855F7", align = "left" }
+        })
+
+        local label_x = 20
+        local dropdown_x = 130
+        local dropdown_w = 230
+        local row_h = 24
+        local y_start = content_y + 35
+
+        for i = start_idx, end_idx do
+            local row_y = y_start + (i - start_idx) * row_h
+            local key = "light" .. i
+            local mem_p = MEM_LIGHT_BASE + (i - 1) * 2
+            local mem_n = mem_p + 1
+
+            -- Combined Filter: Prefab + Name contains index
+            local filter = function(dev)
+                local ph = tonumber(dev and dev.prefab_hash) or 0
+                if not light_prefabs[ph] then return false end
+                local name = tostring(dev and dev.display_name or "")
+                return name:find(tostring(i), 1, true) ~= nil
+            end
+
+            local options, candidates = build_device_options(filter)
+            local selected_index = selected_index_from_saved(candidates, mem_p, mem_n)
+            settings_dropdown_selected[key] = selected_index
+
+            s:element({
+                id = "set_light_L" .. i,
+                type = "label",
+                rect = { unit = "px", x = label_x, y = row_y + 3, w = 120, h = 16 },
+                props = { text = "Light " .. i },
+                style = { font_size = 9, color = "#94A3B8", align = "left" }
+            })
+
+            s:element({
+                id = "set_light_D" .. i,
+                type = "select",
+                rect = { unit = "px", x = dropdown_x, y = row_y, w = dropdown_w, h = 18 },
+                props = {
+                    options = table.concat(options, "|"),
+                    selected = settings_dropdown_selected[key],
+                    open = settings_dropdown_open[key],
+                },
+                on_toggle = function()
+                    settings_dropdown_open[key] = settings_dropdown_open[key] == "true" and "false" or "true"
+                    render()
+                end,
+                on_change = function(option_index)
+                    settings_dropdown_selected[key] = tonumber(option_index) or 0
+                    write_selected_device(settings_dropdown_selected[key], candidates, mem_p, mem_n)
+                    settings_dropdown_open[key] = "false"
+                    render()
+                end
+            })
+        end
+    elseif settings_active_tab == "light_config" then
+        s:element({
+            id = "settings_config_title",
+            type = "label",
+            rect = { unit = "px", x = 20, y = content_y + 10, w = 220, h = 20 },
+            props = { text = "Automation Configuration" },
+            style = { font_size = 11, color = "#10B981", align = "left" }
+        })
+
+        local label_x = 20
+        local input_x = 160
+        local input_w = 60
+        local y_start = content_y + 35
+        local row_h = 28
+
+        -- Text Inputs for Delays
+        local config_fields = {
+            { id = "cfg_on_delay", label = "Turn On Delay (ticks)", mem = MEM_LIGHT_DELAY_ON },
+            { id = "cfg_off_delay", label = "Turn Off Delay (ticks)", mem = MEM_LIGHT_DELAY_OFF },
+            { id = "cfg_row_delay", label = "Row Delay (ticks)", mem = MEM_LIGHT_ROW_DELAY }
+        }
+
+        for i, field in ipairs(config_fields) do
+            local ry = y_start + (i - 1) * row_h
+            s:element({ id = field.id .. "_l", type = "label", rect = { unit = "px", x = label_x, y = ry + 4, w = 130, h = 18 }, props = { text = field.label }, style = { font_size = 10, color = "#94A3B8" } })
+            
+            local val = read(field.mem)
+            s:element({ id = field.id .. "_bg", type = "panel", rect = { unit = "px", x = input_x, y = ry, w = input_w, h = 20 }, style = { bg = "#1E293B" } })
+            s:element({
+                id = field.id .. "_in",
+                type = "textinput",
+                rect = { unit = "px", x = input_x + 2, y = ry + 2, w = input_w - 4, h = 16 },
+                props = { value = tostring(val) },
+                style = { bg = "transparent", text = "#FFFFFF", font_size = 9 },
+                on_change = function(v)
+                    local num = tonumber(v) or 0
+                        write(field.mem, num)
+                        render()
+                end
+            })
+        end
+
+        -- Sequence Mode Dropdown
+        local mode_y = y_start + (3 * row_h)
+        s:element({ id = "cfg_mode_l", type = "label", rect = { unit = "px", x = label_x, y = mode_y + 4, w = 130, h = 18 }, props = { text = "Sequence Mode" }, style = { font_size = 10, color = "#94A3B8" } })
+        
+        local mode_options = { "Random", "Ascending", "Descending" }
+        local current_mode = read(MEM_LIGHT_MODE)
+        s:element({
+            id = "cfg_mode_drop",
             type = "select",
-            rect = { unit = "px", x = dropdown_x, y = row_y, w = dropdown_w, h = 22 },
+            rect = { unit = "px", x = input_x, y = mode_y, w = 110, h = 20 },
             props = {
-                options = table.concat(options, "|"),
-                selected = settings_dropdown_selected[def.key],
-                open = settings_dropdown_open[def.key],
+                options = table.concat(mode_options, "|"),
+                selected = current_mode + 1,
+                open = settings_dropdown_open["light_mode"] or "false",
             },
             on_toggle = function()
-                settings_dropdown_open[def.key] = settings_dropdown_open[def.key] == "true" and "false" or "true"
+                settings_dropdown_open["light_mode"] = settings_dropdown_open["light_mode"] == "true" and "false" or "true"
                 render()
             end,
-            on_change = function(option_index)
-                settings_dropdown_selected[def.key] = tonumber(option_index) or 0
-                write_selected_device(settings_dropdown_selected[def.key], candidates, def.mem_prefab, def.mem_namehash)
-                settings_dropdown_open[def.key] = "false"
+            on_change = function(idx)
+                write(MEM_LIGHT_MODE, tonumber(idx) - 1)
+                settings_dropdown_open["light_mode"] = "false"
+                render()
+            end
+        })
+
+        -- Occupancy Sensor Dropdown
+        local occ_y = mode_y + row_h
+        s:element({ id = "cfg_occ_l", type = "label", rect = { unit = "px", x = label_x, y = occ_y + 4, w = 130, h = 18 }, props = { text = "Occupancy Sensor" }, style = { font_size = 10, color = "#94A3B8" } })
+        
+        local occ_filter = function(dev)
+            local ph = tonumber(dev and dev.prefab_hash) or 0
+            return (occupancy_sensor_prefabs or {})[ph] == true
+        end
+        local o_opts, o_cands = build_device_options(occ_filter)
+        local o_sel = selected_index_from_saved(o_cands, MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)
+        
+        s:element({
+            id = "cfg_occ_drop",
+            type = "select",
+            rect = { unit = "px", x = input_x, y = occ_y, w = 230, h = 20 },
+            props = {
+                options = table.concat(o_opts, "|"),
+                selected = o_sel,
+                open = settings_dropdown_open["occupancy"],
+            },
+            on_toggle = function()
+                settings_dropdown_open["occupancy"] = settings_dropdown_open["occupancy"] == "true" and "false" or "true"
+                render()
+            end,
+            on_change = function(idx)
+                write_selected_device(tonumber(idx), o_cands, MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)
+                settings_dropdown_open["occupancy"] = "false"
                 render()
             end
         })
     end
-
-    scroll:element({
-        id = "settings_devices_line",
-        type = "line",
-        props = { x1 = 20, y1 = 260, x2 = 400, y2 = 260 },
-        style = { color = "#888888", thickness = 2 }
-    })
-
-    y = 280
-
-    -- Sounds
-    scroll:element({
-        id = "sound_label_button",
-        type = "label",
-        rect = { unit = "px", x = 10, y = y, w = 75, h = 25 },
-        props = { text = "Alerts" },
-        style = { font_size = 12, color = "#888888", align = "left" }
-    })
-
-    scroll:element({
-        id = "sound_toggle",
-        type = "toggle",
-        rect = { unit = "px", x = 100, y = y, w = 60, h = 25 },
-        props = { value = soundvalue and "true" or "false" },
-        style = { on_color = "#00aa41", off_color = "#333344", knob = "#7d7d7d" },
-        on_click = function(playerName)
-            soundvalue = not soundvalue
-            if soundvalue == true then
-                write(1, 1)
-            elseif soundvalue == false then
-                write(1, 0)
-                ss.stop_all_sounds()
-            end
-            render()
-        end
-    })
-    scroll:element({
-        id = "sound_label_info",
-        type = "label",
-        rect = { unit = "px", x = 170, y = y, w = 150, h = 25 },
-        props = { text = "(Tab switch required!)" },
-        style = { font_size = 12, color = "#888888", align = "left" }
-    })
-
-    -- Lights
-    y = y + 30
-    scroll:element({
-        id = "lights_label_button",
-        type = "label",
-        rect = { unit = "px", x = 10, y = y, w = 75, h = 25 },
-        props = { text = "Flashlights" },
-        style = { font_size = 12, color = "#888888", align = "left" }
-    })
-
-    scroll:element({
-        id = "lights_toggle",
-        type = "toggle",
-        rect = { unit = "px", x = 100, y = y, w = 60, h = 25 },
-        props = { value = lightvalue and "true" or "false" },
-        style = { on_color = "#00aa41", off_color = "#333344", knob = "#7d7d7d" },
-        on_click = function(playerName)
-            lightvalue = not lightvalue
-            if lightvalue == true then
-                write(2, 1)
-            elseif lightvalue == false then
-                write(2, 0)
-                set_warning_lights(0)
-            end
-            render()
-        end
-    })
-    scroll:element({
-        id = "lights_label_info",
-        type = "label",
-        rect = { unit = "px", x = 170, y = y, w = 150, h = 25 },
-        props = { text = "(Tab switch required!)" },
-        style = { font_size = 12, color = "#888888", align = "left" }
-    })
 
 
 end
@@ -2147,6 +2465,9 @@ set_view(view)
 while true do
     tick = tick + 1
     elapsed = elapsed + 1
+
+    -- Automation logic run every tick
+    run_light_automation()
 
     -- render every 8 ticks
     if tick % 8 == 0 then
