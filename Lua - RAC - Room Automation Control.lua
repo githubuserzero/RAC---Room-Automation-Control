@@ -5,6 +5,7 @@
 -- Vent settings overview for mode/pressure
 -- easy setup through dropdowns to choose devices
 -- 30.03.2026 - added light version of LC - Light Control  
+-- 05.04.2026 - performance improvements
 
 local surfaces = {
     main = ss.ui.surface("main"),
@@ -19,6 +20,11 @@ local W = screen.w
 local H = screen.h
 local tick = 0
 local elapsed = 0
+local LIVE_REFRESH_TICKS = 8
+local gt = 0
+local gtH = 0
+local gtM = 0
+local gtS = 0
 
 -- =============== CONSTANTS ===============
 local LT              = ic.enums.LogicType
@@ -43,7 +49,6 @@ local press_room = 33
 local temp_room_raw = 273.15
 local get_press = 0
 
--- Warnings
 local no2_visible = "false"
 local pol_visible = "false"
 local methane_visible = "false"
@@ -66,29 +71,6 @@ local button_visible_on = "false"
 
 local COLOR_DEVICE_MISSING = "#2b0f0f"
 
-
--- Memory allocation sheet
--- 0 = debug
--- 1 = sounds
--- 2 = warning lights
--- 3 = filtration/aircon pipe safety
--- 4 =
--- 5 =
--- 6 =
--- 7 =
--- 8 =
--- 9 =
--- 10 =
--- 10 - 19 = Prefabs / Namehashes
--- 20 = Filtration On/Off, Auto
--- 21 = AirCon Powersafemode
--- 22 = Vent 1 Mode
--- 23 = Vent 2 Mode
--- 32 = Gas Sensor Prefab
--- 33 = Gas Sensor Namehash
--- 34 = Warning Lights Prefab
--- 35 = Warning Lights Namehash
-
 local MEM_DEBUG = 0
 local MEM_SOUNDS = 1
 local MEM_WARNING_LIGHTS = 2
@@ -110,14 +92,14 @@ local MEM_NAMEHASH_SENSOR = 33
 local MEM_PREFAB_LIGHTS = 34
 local MEM_NAMEHASH_LIGHTS = 35
 
--- Light Automation Persistent Memory (Starting at 100)
-local MEM_LIGHT_BASE = 100 -- 100-139 for 20 Light Prefab/Namehash pairs
+local MEM_LIGHT_BASE = 100
 local MEM_OCCUPANCY_PREFAB = 140
 local MEM_OCCUPANCY_NAMEHASH = 141
 local MEM_LIGHT_DELAY_ON = 142
 local MEM_LIGHT_DELAY_OFF = 143
 local MEM_LIGHT_ROW_DELAY = 144
-local MEM_LIGHT_MODE = 145 -- 0: Random, 1: Ascending, 2: Descending
+local MEM_LIGHT_MODE = 145
+local MEM_REFRESH_TICKS = 146
 
 local settings_dropdown_selected = {
     sensor = 0,
@@ -138,13 +120,15 @@ local settings_dropdown_open = {
     occupancy = "false",
 }
 
--- Light Settings Tab Logic
-local settings_active_tab = "devices" -- devices, light1, light2, light_config
+
+local settings_active_tab = "devices"
 for i = 1, 20 do
     settings_dropdown_open["light" .. i] = "false"
 end
 
--- Light Automation State
+local cached_rac_dropdowns = nil
+
+
 local L_STATE = { IDLE = 0, WAIT_ON = 1, LIGHTING_ON = 2, ACTIVE = 3, WAIT_OFF = 4, LIGHTING_OFF = 5 }
 local light_auto = {
     state = L_STATE.IDLE,
@@ -301,6 +285,79 @@ local function device_list_safe()
     return devices
 end
 
+local function rac_build_options(all_devs, predicate)
+    local options = { "Select" }
+    local candidates = {}
+    for i, dev in ipairs(all_devs) do
+        if predicate == nil or predicate(dev) then
+            local label = tostring((dev and dev.display_name) or ("Device " .. tostring(i)))
+            label = label:gsub("|", "/")
+            table.insert(options, label)
+            table.insert(candidates, dev)
+        end
+    end
+    if #options == 1 then
+        table.insert(options, "No devices found")
+    end
+    return options, candidates
+end
+
+local function rac_write_selected_device(index, candidates, mem_prefab, mem_namehash)
+    if index == 0 then
+        write(mem_prefab, 0)
+        write(mem_namehash, 0)
+        return
+    end
+    local picked = candidates[index]
+    if picked ~= nil then
+        write(mem_prefab, tonumber(picked.prefab_hash) or 0)
+        write(mem_namehash, tonumber(picked.name_hash) or 0)
+    end
+end
+
+local function rac_selected_index(candidates, mem_prefab, mem_namehash)
+    local saved_prefab = tonumber(read(mem_prefab)) or 0
+    local saved_namehash = tonumber(read(mem_namehash)) or 0
+    if saved_prefab == 0 or saved_namehash == 0 then return 0 end
+    for i, dev in ipairs(candidates) do
+        local ph = tonumber(dev and dev.prefab_hash) or 0
+        local nh = tonumber(dev and dev.name_hash) or 0
+        if ph == saved_prefab and nh == saved_namehash then
+            return i
+        end
+    end
+    return 0
+end
+
+local function populate_rac_dropdown_cache()
+    local all_devs = device_list_safe()
+    cached_rac_dropdowns = {}
+    local vent_f    = function(dev) return vent_prefabs[tonumber(dev and dev.prefab_hash) or 0] == true end
+    local aircon_f  = function(dev) return aircon_prefabs[tonumber(dev and dev.prefab_hash) or 0] == true end
+    local filt_f    = function(dev) return filtration_prefabs[tonumber(dev and dev.prefab_hash) or 0] == true end
+    local sensor_f  = function(dev) return sensor_prefabs[tonumber(dev and dev.prefab_hash) or 0] == true end
+    local lights_f  = function(dev) return warning_light_prefabs[tonumber(dev and dev.prefab_hash) or 0] == true end
+    local occ_f     = function(dev) return (occupancy_sensor_prefabs or {})[tonumber(dev and dev.prefab_hash) or 0] == true end
+    local function e(f) local o, c = rac_build_options(all_devs, f); return { options = o, candidates = c } end
+    cached_rac_dropdowns["sensor"]    = e(sensor_f)
+    cached_rac_dropdowns["lights"]    = e(lights_f)
+    cached_rac_dropdowns["vent1"]     = e(vent_f)
+    cached_rac_dropdowns["vent2"]     = e(vent_f)
+    cached_rac_dropdowns["aircon"]    = e(aircon_f)
+    cached_rac_dropdowns["filter"]    = e(filt_f)
+    cached_rac_dropdowns["occupancy"] = e(occ_f)
+    for i = 1, 20 do
+        local idx = i
+        local lf = function(dev)
+            local ph = tonumber(dev and dev.prefab_hash) or 0
+            if not light_prefabs[ph] then return false end
+            local name = tostring(dev and dev.display_name or "")
+            return name:find(tostring(idx), 1, true) ~= nil
+        end
+        cached_rac_dropdowns["light" .. i] = e(lf)
+    end
+end
+
 local function read_gas_ratio_pct(prefab, namehash, logic_name)
     local logic_type = LT[logic_name]
     if logic_type == nil then return 0 end
@@ -316,7 +373,9 @@ local function time()
     return gtH, gtM, gtS
 end
 
+local DEBUG_LOG_ENABLED = false
 local function log_action(message)
+    if not DEBUG_LOG_ENABLED then return end
     time()
     print("[RoomControl] H" .. gtH .. " : M" .. gtM .. " | " .. tostring(message))
 end
@@ -416,7 +475,7 @@ local function get_sensordata()
         hcl_visible = "false"
         sil_visible = "false"
         ozone_visible = "false"
-        -- Reset new gas levels
+
         methane_level = 0
         h2_level = 0
         n2h4_level = 0
@@ -456,7 +515,7 @@ local function get_sensordata()
     return oxygen_level, nitrogen_level, carbon_dioxide_level, nitrous_level, pol_level, methane_level, temp_room, press_room, temp_room_raw, get_press, h2_level, n2h4_level, he_level, hcl_level, sil_level, ozone_level
 end
 
--- Checking for X, methane or NO2 and set warning text & color
+
 local function check_warning()
     if nitrous_level > 0 then
         no2_visible = "true"
@@ -469,7 +528,7 @@ local function check_warning()
         pol_visible = "false"
     end
     
-    -- Check new gases
+
     if methane_level > 0 then
         methane_visible = "true"
     else
@@ -510,7 +569,7 @@ local function check_warning()
                         h2_level > 0 or n2h4_level > 0 or he_level > 0 or 
                         hcl_level > 0 or sil_level > 0 or ozone_level > 0
 
-    -- Play sounds if Alerts toggle true or flashlights when flashlights true
+
     if has_warning then
         if SOUNDS == 1 then
             ss.play_sound(ss.sounds.alerts.Warning)
@@ -530,8 +589,7 @@ local function check_warning()
     return methane_visible, pol_visible, no2_visible
 end
 
--- Check current temp and set color depending on it
--- with k to c conversation
+
 local function tempcolor(value)
     local valuec = value - 273.15
     if valuec >= 44 then return "#e60000" end
@@ -539,7 +597,7 @@ local function tempcolor(value)
     if valuec >= 15 then return "#00aaff" end
     return "#140cff"
 end
--- without conversation
+
 local function tempsettingcolor(value)
     if value == nil then return "#666666" end
     if value >= 44 then return "#e60000" end
@@ -548,7 +606,6 @@ local function tempsettingcolor(value)
     return "#140cff"
 end
 
--- percent color filtration
 local function pctcolor(value)
     if value == nil then return "#666666" end
     if value >= 90 then return "#13e600" end
@@ -557,7 +614,7 @@ local function pctcolor(value)
     return "#ff0c0c"
 end
 
--- Check current press and set color depending on it
+
 local function pressc(valuec)
     if valuec == nil then return "#666666" end
     if valuec >= 50 then return "#13e600" end
@@ -566,7 +623,7 @@ local function pressc(valuec)
     return "#ff0c0c"
 end
 
--- Read AirCon stuff
+
 local function read_aircon()
     if not has_hash_pair(prefab_aircon, namehash_aircon) then
         temp_setting = nil
@@ -635,7 +692,7 @@ local function read_aircon()
 
     return temp_setting, op_temp_eff, temp_diff_eff, press_eff, aircon_button_visible_auto, aircon_button_visible_off, aircon_button_visible_on, aircon_color
 end
--- Write temperature setting for aircon
+
 local function write_temp(v)
     if not has_hash_pair(prefab_aircon, namehash_aircon) then return end
     local cur_setting = batch_read_name(prefab_aircon, namehash_aircon, LT.Setting, LBM.Average)
@@ -649,7 +706,7 @@ local function write_temp_value(v)
     batch_write_name(prefab_aircon, namehash_aircon, LT.Setting, value)
 end
 
--- Read slot status from filtration / set button color state and, if pipe safety true, set on/off pressure levels
+
 local function read_filter()
     if not has_hash_pair(prefab_filter, namehash_filter) then
         read_slot1 = 0
@@ -672,7 +729,7 @@ local function read_filter()
         button_visible_off = "#222020"
         button_visible_on = "#222020"
         if not has_hash_pair(prefab_sensor, namehash_sensor) then
-            -- No selected sensor: keep auto selected, but do not control filtration.
+
         elseif methane_level > 0 then
             if has_hash_pair(prefab_filter, namehash_filter) then
                 if read_outpress > 30000 then
@@ -780,7 +837,7 @@ local function read_filter()
     return read_slot1, read_slot2, button_visible_on, button_visible_off, button_visible_auto, filter_color
 end
 
--- Read and set vent settings/mode
+
 local function read_vents()
     if has_hash_pair(prefab_vent1, namehash_vent1) then
         vent1_setting_current_internal = batch_read_name(prefab_vent1, namehash_vent1, LT.PressureInternal, LBM.Average)
@@ -889,12 +946,12 @@ local function shuffle(t)
 end
 
 local function generate_light_sequence(mode, indices)
-    if mode == 0 then -- Random
+    if mode == 0 then 
         return shuffle(indices)
-    elseif mode == 1 then -- Ascending
+    elseif mode == 1 then 
         table.sort(indices)
         return indices
-    elseif mode == 2 then -- Descending
+    elseif mode == 2 then 
         table.sort(indices, function(a, b) return a > b end)
         return indices
     end
@@ -911,13 +968,12 @@ local function run_light_automation()
     local occ_p, occ_n = selected_hash_pair(MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)
     if occ_p == nil or occ_n == nil then return end
 
-    -- Throttled sensor check (every 5 ticks)
+
     if tick % 5 == 0 then
         light_auto.last_sensor_val = (batch_read_name(occ_p, occ_n, LT.Activate, LBM.Average) or 0)
     end
     local current_occ = light_auto.last_sensor_val > 0
 
-    -- State Transitions
     if light_auto.state == L_STATE.IDLE then
         if current_occ then
             light_auto.state = L_STATE.WAIT_ON
@@ -1059,11 +1115,8 @@ local function render_nav_tabs()
 end
 
 local function render_main_view()
-    local content_y = 110 -- Below header + tabs
-    -- Left column - Gas composition
-    -- Using ss.ui.icons.gas convenience enum for icon names
+    local content_y = 110
 
-    -- Oxygen
     s:element({
         id = "1temp_label",
         type = "label",
@@ -1091,7 +1144,7 @@ local function render_main_view()
         props = { text = string.format("%.1f%%", oxygen_level) },
         style = { font_size = 14, color = oxygen_level > 25 and "#33ff3d" or "#ff0000", align = "left" }
     }))
-    -- Nitrogen
+
     s:element({
         id = "n2_icon",
         type = "icon",
@@ -1112,7 +1165,7 @@ local function render_main_view()
         props = { text = string.format("%.1f%%", nitrogen_level) },
         style = { font_size = 14, color = nitrogen_level > 50 and "#33ff3d" or "#ff0000", align = "left" }
     }))
-    -- CarbonDioxide
+
     s:element({
         id = "co2_icon",
         type = "icon",
@@ -1135,7 +1188,7 @@ local function render_main_view()
         style = { font_size = 14, color = carbon_dioxide_level < 5 and "#33ff3d" or "#ff0000", align = "left" }
     }))
 
-    -- Nitrous Warning
+
     remember_ui_handle("main", "no2_icon", s:element({
         id = "no2_icon",
         type = "icon",
@@ -1149,7 +1202,7 @@ local function render_main_view()
         props = { text = "WARNING! - NitrousOxide Detected", visible = no2_visible },
         style = { font_size = 14, color = "#9c0000", align = "left" }
     }))
-    -- Pollutant warning 
+
     remember_ui_handle("main", "pol_icon", s:element({
         id = "pol_icon",
         type = "icon",
@@ -1164,7 +1217,7 @@ local function render_main_view()
         style = { font_size = 14, color = "#9c0000", align = "left" }
     }))
     
-    -- Methane warning 
+
     remember_ui_handle("main", "ch4_icon", s:element({
         id = "ch4_icon",
         type = "icon",
@@ -1179,7 +1232,7 @@ local function render_main_view()
         style = { font_size = 14, color = "#9c0000", align = "left" }
     }))
     
-    -- Hydrogen warning 
+
     remember_ui_handle("main", "h2_icon", s:element({
         id = "h2_icon",
         type = "icon",
@@ -1194,7 +1247,7 @@ local function render_main_view()
         style = { font_size = 14, color = "#9c0000", align = "left" }
     }))
     
-    -- Hydrazine warning 
+
     remember_ui_handle("main", "n2h4_icon", s:element({
         id = "n2h4_icon",
         type = "icon",
@@ -1209,7 +1262,7 @@ local function render_main_view()
         style = { font_size = 14, color = "#9c0000", align = "left" }
     }))
     
-    -- Helium warning 
+
     remember_ui_handle("main", "he_icon", s:element({
         id = "he_icon",
         type = "icon",
@@ -1224,7 +1277,7 @@ local function render_main_view()
         style = { font_size = 14, color = "#9c0000", align = "left" }
     }))
     
-    -- Ozone warning 
+
     remember_ui_handle("main", "o3_icon", s:element({
         id = "o3_icon",
         type = "icon",
@@ -1239,7 +1292,7 @@ local function render_main_view()
         style = { font_size = 14, color = "#9c0000", align = "left" }
     }))
     
-    -- Silanol warning 
+ 
     remember_ui_handle("main", "sil_icon", s:element({
         id = "sil_icon",
         type = "icon",
@@ -1255,7 +1308,7 @@ local function render_main_view()
     }))
     
     
-    -- Hydrochloric Acid warning 
+
     remember_ui_handle("main", "hcl_icon", s:element({
         id = "hcl_icon",
         type = "icon",
@@ -1271,7 +1324,6 @@ local function render_main_view()
     }))
 
 
-    -- Right column - Room Temp
     local right_x = W - 150
     s:element({
         id = "temp_panel",
@@ -1279,7 +1331,7 @@ local function render_main_view()
         rect = { unit = "px", x = right_x, y = content_y + 20, w = 140, h = 110 },
         style = { bg = "#1A1A2E" }
     })
-    -- Border around temp panel
+
     remember_ui_handle("main", "temp_border", s:element({
         id = "temp_border",
         type = "border",
@@ -1300,14 +1352,14 @@ local function render_main_view()
         props = { text = fmt(temp_room) .. " °C" },
         style = { font_size = 28, color = tempcolor(temp_room_raw), align = "center" }
     }))
-    -- Pressure panel
+
     s:element({
         id = "press_panel",
         type = "panel",
         rect = { unit = "px", x = right_x, y = content_y + 150, w = 140, h = 110 },
         style = { bg = "#1A1A2E" }
     })
-    -- Border around pressure panel
+
     remember_ui_handle("main", "press_border", s:element({
         id = "press_border",
         type = "border",
@@ -1377,10 +1429,9 @@ function update_main_view()
 end
 
 local function render_device_view()
-    local content_y = 110 -- Below header + tabs
+    local content_y = 110
     local right_x = 20
 
-    -- Right column - AirCon control
     s:element({
         id = "aircon_panel",
         type = "panel",
@@ -1395,7 +1446,7 @@ local function render_device_view()
         style = { font_size = 11, color = aircon_color, align = "center" }
     })
     local right_x = right_x + 10
-    -- AirCon Settings
+
     s:element({
         id = "aircon_temp_label",
         type = "label",
@@ -1410,8 +1461,7 @@ local function render_device_view()
         props = { text = fmt(temp_setting) .. " °C" },
         style = { font_size = 11, color = tempsettingcolor(temp_setting), align = "left" }
     })
-    -- AirCon Settings - Textfield/Buttons
-    --Textfield
+
     s:element({
         id = "airconsettings_button_panel_bg1",
         type = "panel",
@@ -1429,7 +1479,7 @@ local function render_device_view()
             render()
         end
     })
-    -- + Button
+
     s:element({
         id = "airconsettings_button_panel_bg2",
         type = "panel",
@@ -1447,7 +1497,7 @@ local function render_device_view()
             render()
         end
     })
-    -- - Button
+
     s:element({
         id = "airconsettings_button_panel_bg3",
         type = "panel",
@@ -1465,7 +1515,7 @@ local function render_device_view()
             render()
         end
     })
-    -- OP Efficiency
+
     s:element({
         id = "aircon_opeffi_label1",
         type = "label",
@@ -1480,7 +1530,7 @@ local function render_device_view()
         props = { text = fmt(op_temp_eff) .. " %" },
         style = { font_size = 10, color = pctcolor(op_temp_eff), align = "left" }
     })
-    -- Temp Effi
+
     s:element({
         id = "aircon_tempeffi_label1",
         type = "label",
@@ -1495,7 +1545,7 @@ local function render_device_view()
         props = { text = fmt(temp_diff_eff) .. " %" },
         style = { font_size = 10, color = pctcolor(temp_diff_eff), align = "left" }
     })
-    -- Press Effi
+
     s:element({
         id = "aircon_press_label_effi1",
         type = "label",
@@ -1511,7 +1561,6 @@ local function render_device_view()
         style = { font_size = 11, color = pctcolor(press_eff), align = "left" }
     })
 
-    -- Right column - Filtration control
     local content_y = content_y + 120
     local right_x = right_x -10
     s:element({
@@ -1527,7 +1576,7 @@ local function render_device_view()
         props = { text = "Filtration" },
         style = { font_size = 11, color = filter_color, align = "center" }
     })
-    -- Filtration Settings - On/Off/Auto Buttons
+
     s:element({
         id = "filter_active_panel1",
         type = "panel",
@@ -1541,7 +1590,7 @@ local function render_device_view()
         props = { text = "ON" },
         style = { bg = "#268409", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(20, 1) -- 20 = Filtration 1 = On / 0 = Off / 2 = Auto
+            write(20, 1)
             render()
         end
     })
@@ -1559,7 +1608,7 @@ local function render_device_view()
         props = { text = "OFF" },
         style = { bg = "#880404", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(20, 0) -- 20 = Filtration 1 = On / 0 = Off / 2 = Auto
+            write(20, 0)
             render()
         end
     })
@@ -1577,11 +1626,11 @@ local function render_device_view()
         props = { text = "AUTO" },
         style = { bg = "#02a4a2", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(20, 2) -- 20 = Filtration 1 = On / 0 = Off / 2 = Auto
+            write(20, 2)
             render()
         end
     })
-    -- Slot 0 & 1 readings
+
     s:element({
         id = "filter_slot0_label1",
         type = "label",
@@ -1611,7 +1660,7 @@ local function render_device_view()
         style = { font_size = 10, color = pctcolor(read_slot2), align = "left" }
     })
 
-    -- Aircon Automatic Settings
+
     local content_y = content_y + 95
 
     s:element({
@@ -1641,7 +1690,7 @@ local function render_device_view()
         props = { text = "ON" },
         style = { bg = "#268409", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(21, 1) -- 21 = AirCon Powersafemode 1 = On / 0 = Off / 2 = Auto
+            write(21, 1) 
             render()
         end
     })
@@ -1659,7 +1708,7 @@ local function render_device_view()
         props = { text = "OFF" },
         style = { bg = "#880404", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(21, 0) -- 21 = AirCon Powersafemode 1 = On / 0 = Off / 2 = Auto
+            write(21, 0)
             render()
         end
     })
@@ -1677,16 +1726,14 @@ local function render_device_view()
         props = { text = "AUTO" },
         style = { bg = "#02a4a2", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(21, 2) -- 21 = AirCon Powersafemode 1 = On / 0 = Off / 2 = Auto
+            write(21, 2)
             render()
         end
     })
 
-    -- Left Column
     local content_y = 110
     local right_x = W - 220
 
-    -- Vent Settings
     s:element({
         id = "vent_button_panel",
         type = "panel",
@@ -1708,8 +1755,7 @@ local function render_device_view()
         style = { font_size = 11, color = vent1_color, align = "center" }
     })
     
-    -- Vent Textfield internal
-    -- Internal Press label
+
     s:element({
         id = "vent_intern_setting_label",
         type = "label",
@@ -1724,7 +1770,7 @@ local function render_device_view()
         props = { text = fmt(vent1_setting_current_internal) .. " kPa" },
         style = { font_size = 11, color = pressc(vent1_setting_current_internal), align = "left" }
     })
-    -- Internal press textfield
+
     s:element({
         id = "vent_intern_button_panel_bg1",
         type = "panel",
@@ -1744,7 +1790,7 @@ local function render_device_view()
         end
     })
 
-    -- External Press label
+
     s:element({
         id = "vent_extern_setting_label",
         type = "label",
@@ -1759,7 +1805,7 @@ local function render_device_view()
         props = { text = fmt(vent1_setting_current_external) .. " kPa" },
         style = { font_size = 11, color = pressc(vent1_setting_current_external), align = "left" }
     })
-    -- External press textfield
+
     s:element({
         id = "vent_extern_button_panel_bg1",
         type = "panel",
@@ -1782,7 +1828,7 @@ local function render_device_view()
 
     local content_y = content_y + 105
     local right_x = right_x - 5
-    -- Inward button
+
     s:element({
         id = "vent_panel1",
         type = "panel",
@@ -1796,13 +1842,13 @@ local function render_device_view()
         props = { text = "IN" },
         style = { bg = "#880404", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(22, 1) -- 22 = Vent1 Mode 1 / Inward
+            write(22, 1) 
             if not has_hash_pair(prefab_vent1, namehash_vent1) then return end
             batch_write_name(prefab_vent1, namehash_vent1, LT.Mode, 1)
             render()
         end
     })
-    -- Outward button
+
     s:element({
         id = "vent1_active_panel2",
         type = "panel",
@@ -1816,13 +1862,13 @@ local function render_device_view()
         props = { text = "OUT" },
         style = { bg = "#0b3ccf", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(22, 0) -- 22 = Vent1 Mode 0 / Outward
+            write(22, 0) 
             if not has_hash_pair(prefab_vent1, namehash_vent1) then return end
             batch_write_name(prefab_vent1, namehash_vent1, LT.Mode, 0)
             render()
         end
     })
-    -- on/off button
+
     s:element({
         id = "vent1_active_panel3",
         type = "panel",
@@ -1865,8 +1911,6 @@ local function render_device_view()
         style = { font_size = 11, color = vent2_color, align = "center" }
     })
     
-    -- Vent Textfield internal
-    -- Internal Press label
     s:element({
         id = "vent2_intern_setting_label",
         type = "label",
@@ -1881,7 +1925,7 @@ local function render_device_view()
         props = { text = fmt(vent2_setting_current_internal) .. " kPa" },
         style = { font_size = 11, color = pressc(vent2_setting_current_internal), align = "left" }
     })
-    -- Internal press textfield
+
     s:element({
         id = "vent2_intern_button_panel_bg1",
         type = "panel",
@@ -1901,7 +1945,6 @@ local function render_device_view()
         end
     })
 
-    -- External Press label
     s:element({
         id = "vent2_extern_setting_label",
         type = "label",
@@ -1916,7 +1959,7 @@ local function render_device_view()
         props = { text = fmt(vent2_setting_current_external) .. " kPa" },
         style = { font_size = 11, color = pressc(vent2_setting_current_external), align = "left" }
     })
-    -- External press textfield
+
     s:element({
         id = "vent2_extern_button_panel_bg1",
         type = "panel",
@@ -1939,7 +1982,7 @@ local function render_device_view()
 
     local content_y = content_y + 105
     local right_x = right_x - 5
-    -- Inward button
+
     s:element({
         id = "vent_panel2",
         type = "panel",
@@ -1953,13 +1996,13 @@ local function render_device_view()
         props = { text = "IN" },
         style = { bg = "#880404", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(23, 1) -- 23 = Vent2 Mode 1 / Inward
+            write(23, 1) 
             if not has_hash_pair(prefab_vent2, namehash_vent2) then return end
             batch_write_name(prefab_vent2, namehash_vent2, LT.Mode, 1)
             render()
         end
     })
-    -- Outward button
+
     s:element({
         id = "vent2_active_panel2",
         type = "panel",
@@ -1973,13 +2016,13 @@ local function render_device_view()
         props = { text = "OUT" },
         style = { bg = "#0b3ccf", text = "#FFFFFF", font_size = 10, gradient = "#222020", gradient_dir = "vertical" },
         on_click = function()
-            write(23, 0) -- 23 = Vent2 Mode 0 / Outward
+            write(23, 0) 
             if not has_hash_pair(prefab_vent2, namehash_vent2) then return end
             batch_write_name(prefab_vent2, namehash_vent2, LT.Mode, 0)
             render()
         end
     })
-    -- on/off button
+
     s:element({
         id = "vent2_active_panel3",
         type = "panel",
@@ -2006,7 +2049,7 @@ local function render_device_view()
 end
 
 local function render_settings_view()
-    -- Subtab Navigation
+
     local tab_w = (W - 20) / 4
     local tab_x = 10
     local tab_y = 85
@@ -2047,82 +2090,13 @@ local function render_settings_view()
         style = { bg = "#0F172A" }
     })
 
-    local function build_device_options(predicate)
-        local options = { "Select" }
-        local candidates = {}
-        for i, dev in ipairs(device_list_safe()) do
-            if predicate == nil or predicate(dev) then
-                local label = tostring((dev and dev.display_name) or ("Device " .. tostring(i)))
-                label = label:gsub("|", "/")
-                table.insert(options, label)
-                table.insert(candidates, dev)
-            end
-        end
-        if #options == 1 then
-            table.insert(options, "No devices found")
-        end
-        return options, candidates
-    end
-
-    local function write_selected_device(index, candidates, mem_prefab, mem_namehash)
-        if index == 0 then
-            write(mem_prefab, 0)
-            write(mem_namehash, 0)
-            return
-        end
-        local picked = candidates[index]
-        if picked ~= nil then
-            write(mem_prefab, tonumber(picked.prefab_hash) or 0)
-            write(mem_namehash, tonumber(picked.name_hash) or 0)
-        end
-    end
-
-    local function selected_index_from_saved(candidates, mem_prefab, mem_namehash)
-        local saved_prefab = tonumber(read(mem_prefab)) or 0
-        local saved_namehash = tonumber(read(mem_namehash)) or 0
-        if saved_prefab == 0 or saved_namehash == 0 then return 0 end
-        for i, dev in ipairs(candidates) do
-            local ph = tonumber(dev and dev.prefab_hash) or 0
-            local nh = tonumber(dev and dev.name_hash) or 0
-            if ph == saved_prefab and nh == saved_namehash then
-                return i
-            end
-        end
-        return 0
-    end
-
-    local vent_filter = function(dev)
-        local prefab_hash = tonumber(dev and dev.prefab_hash) or 0
-        return vent_prefabs[prefab_hash] == true
-    end
-
-    local aircon_filter = function(dev)
-        local prefab_hash = tonumber(dev and dev.prefab_hash) or 0
-        return aircon_prefabs[prefab_hash] == true
-    end
-
-    local filtration_filter = function(dev)
-        local prefab_hash = tonumber(dev and dev.prefab_hash) or 0
-        return filtration_prefabs[prefab_hash] == true
-    end
-
-    local sensor_filter = function(dev)
-        local prefab_hash = tonumber(dev and dev.prefab_hash) or 0
-        return sensor_prefabs[prefab_hash] == true
-    end
-
-    local lights_filter = function(dev)
-        local prefab_hash = tonumber(dev and dev.prefab_hash) or 0
-        return warning_light_prefabs[prefab_hash] == true
-    end
-
     local dropdown_defs = {
-        { id = "cfg_sensor", key = "sensor", label = "Gas Sensor", mem_prefab = MEM_PREFAB_SENSOR, mem_namehash = MEM_NAMEHASH_SENSOR, filter = sensor_filter },
-        { id = "cfg_lights", key = "lights", label = "Warning Lights", mem_prefab = MEM_PREFAB_LIGHTS, mem_namehash = MEM_NAMEHASH_LIGHTS, filter = lights_filter },
-        { id = "cfg_vent1", key = "vent1", label = "Vent 1", mem_prefab = MEM_PREFAB_VENT1, mem_namehash = MEM_NAMEHASH_VENT1, filter = vent_filter },
-        { id = "cfg_vent2", key = "vent2", label = "Vent 2", mem_prefab = MEM_PREFAB_VENT2, mem_namehash = MEM_NAMEHASH_VENT2, filter = vent_filter },
-        { id = "cfg_aircon", key = "aircon", label = "AirCon", mem_prefab = MEM_PREFAB_AIRCON, mem_namehash = MEM_NAMEHASH_AIRCON, filter = aircon_filter },
-        { id = "cfg_filter", key = "filter", label = "Filtration", mem_prefab = MEM_PREFAB_FILTER, mem_namehash = MEM_NAMEHASH_FILTER, filter = filtration_filter },
+        { id = "cfg_sensor", key = "sensor", label = "Gas Sensor",     mem_prefab = MEM_PREFAB_SENSOR, mem_namehash = MEM_NAMEHASH_SENSOR },
+        { id = "cfg_lights", key = "lights", label = "Warning Lights", mem_prefab = MEM_PREFAB_LIGHTS, mem_namehash = MEM_NAMEHASH_LIGHTS },
+        { id = "cfg_vent1",  key = "vent1",  label = "Vent 1",         mem_prefab = MEM_PREFAB_VENT1,  mem_namehash = MEM_NAMEHASH_VENT1  },
+        { id = "cfg_vent2",  key = "vent2",  label = "Vent 2",         mem_prefab = MEM_PREFAB_VENT2,  mem_namehash = MEM_NAMEHASH_VENT2  },
+        { id = "cfg_aircon", key = "aircon", label = "AirCon",         mem_prefab = MEM_PREFAB_AIRCON, mem_namehash = MEM_NAMEHASH_AIRCON },
+        { id = "cfg_filter", key = "filter", label = "Filtration",     mem_prefab = MEM_PREFAB_FILTER, mem_namehash = MEM_NAMEHASH_FILTER },
     }
 
     if settings_active_tab == "devices" then
@@ -2142,8 +2116,10 @@ local function render_settings_view()
 
         for i, def in ipairs(dropdown_defs) do
             local row_y = y_start + (i - 1) * row_h
-            local options, candidates = build_device_options(def.filter)
-            local selected_index = selected_index_from_saved(candidates, def.mem_prefab, def.mem_namehash)
+            local cached_entry = cached_rac_dropdowns and cached_rac_dropdowns[def.key] or { options = { "Select", "No devices found" }, candidates = {} }
+            local options = cached_entry.options
+            local candidates = cached_entry.candidates
+            local selected_index = rac_selected_index(candidates, def.mem_prefab, def.mem_namehash)
             settings_dropdown_selected[def.key] = selected_index
 
             s:element({
@@ -2164,12 +2140,15 @@ local function render_settings_view()
                     open = settings_dropdown_open[def.key],
                 },
                 on_toggle = function()
+                    if cached_rac_dropdowns == nil then populate_rac_dropdown_cache() end
                     settings_dropdown_open[def.key] = settings_dropdown_open[def.key] == "true" and "false" or "true"
                     render()
                 end,
                 on_change = function(option_index)
-                    settings_dropdown_selected[def.key] = tonumber(option_index) or 0
-                    write_selected_device(settings_dropdown_selected[def.key], candidates, def.mem_prefab, def.mem_namehash)
+                    local cidx = tonumber(option_index) or 0
+                    settings_dropdown_selected[def.key] = cidx
+                    local centry = cached_rac_dropdowns and cached_rac_dropdowns[def.key] or { candidates = {} }
+                    rac_write_selected_device(cidx, centry.candidates, def.mem_prefab, def.mem_namehash)
                     settings_dropdown_open[def.key] = "false"
                     render()
                 end
@@ -2177,7 +2156,25 @@ local function render_settings_view()
         end
 
         local toggle_y = y_start + (#dropdown_defs * row_h) + 10
-        -- Alerts Toggle
+
+        -- Refresh Rate
+        local refresh_y = toggle_y + 30
+        s:element({ id = "refresh_ticks_label", type = "label", rect = { unit = "px", x = 20, y = refresh_y + 4, w = 130, h = 18 }, props = { text = "Refresh Rate (ticks)" }, style = { font_size = 10, color = "#94A3B8" } })
+        s:element({ id = "refresh_ticks_bg", type = "panel", rect = { unit = "px", x = 170, y = refresh_y, w = 60, h = 20 }, style = { bg = "#1E293B" } })
+        s:element({
+            id = "refresh_ticks_in",
+            type = "textinput",
+            rect = { unit = "px", x = 172, y = refresh_y + 2, w = 56, h = 16 },
+            props = { value = tostring(LIVE_REFRESH_TICKS) },
+            style = { bg = "transparent", text = "#FFFFFF", font_size = 9 },
+            on_change = function(v)
+                local num = math.max(1, math.min(120, tonumber(v) or 8))
+                LIVE_REFRESH_TICKS = num
+                write(MEM_REFRESH_TICKS, num)
+            end
+        })
+
+
         s:element({ id = "sound_label_btn", type = "label", rect = { unit = "px", x = 20, y = toggle_y, w = 100, h = 20 }, props = { text = "Alerts" }, style = { font_size = 10, color = "#94A3B8" } })
         s:element({
             id = "sound_toggle", type = "toggle", rect = { unit = "px", x = 110, y = toggle_y, w = 50, h = 20 }, props = { value = soundvalue and "true" or "false" },
@@ -2189,7 +2186,7 @@ local function render_settings_view()
             end
         })
 
-        -- Flashlights Toggle
+
         s:element({ id = "flash_label_btn", type = "label", rect = { unit = "px", x = 200, y = toggle_y, w = 100, h = 20 }, props = { text = "Flashlights" }, style = { font_size = 10, color = "#94A3B8" } })
         s:element({
             id = "flash_toggle", type = "toggle", rect = { unit = "px", x = 290, y = toggle_y, w = 50, h = 20 }, props = { value = lightvalue and "true" or "false" },
@@ -2225,16 +2222,10 @@ local function render_settings_view()
             local mem_p = MEM_LIGHT_BASE + (i - 1) * 2
             local mem_n = mem_p + 1
 
-            -- Combined Filter: Prefab + Name contains index
-            local filter = function(dev)
-                local ph = tonumber(dev and dev.prefab_hash) or 0
-                if not light_prefabs[ph] then return false end
-                local name = tostring(dev and dev.display_name or "")
-                return name:find(tostring(i), 1, true) ~= nil
-            end
-
-            local options, candidates = build_device_options(filter)
-            local selected_index = selected_index_from_saved(candidates, mem_p, mem_n)
+            local cached_entry = cached_rac_dropdowns and cached_rac_dropdowns[key] or { options = { "Select", "No devices found" }, candidates = {} }
+            local options = cached_entry.options
+            local candidates = cached_entry.candidates
+            local selected_index = rac_selected_index(candidates, mem_p, mem_n)
             settings_dropdown_selected[key] = selected_index
 
             s:element({
@@ -2255,12 +2246,15 @@ local function render_settings_view()
                     open = settings_dropdown_open[key],
                 },
                 on_toggle = function()
+                    if cached_rac_dropdowns == nil then populate_rac_dropdown_cache() end
                     settings_dropdown_open[key] = settings_dropdown_open[key] == "true" and "false" or "true"
                     render()
                 end,
                 on_change = function(option_index)
-                    settings_dropdown_selected[key] = tonumber(option_index) or 0
-                    write_selected_device(settings_dropdown_selected[key], candidates, mem_p, mem_n)
+                    local cidx = tonumber(option_index) or 0
+                    settings_dropdown_selected[key] = cidx
+                    local centry = cached_rac_dropdowns and cached_rac_dropdowns[key] or { candidates = {} }
+                    rac_write_selected_device(cidx, centry.candidates, mem_p, mem_n)
                     settings_dropdown_open[key] = "false"
                     render()
                 end
@@ -2281,7 +2275,7 @@ local function render_settings_view()
         local y_start = content_y + 35
         local row_h = 28
 
-        -- Text Inputs for Delays
+
         local config_fields = {
             { id = "cfg_on_delay", label = "Turn On Delay (ticks)", mem = MEM_LIGHT_DELAY_ON },
             { id = "cfg_off_delay", label = "Turn Off Delay (ticks)", mem = MEM_LIGHT_DELAY_OFF },
@@ -2308,7 +2302,7 @@ local function render_settings_view()
             })
         end
 
-        -- Sequence Mode Dropdown
+
         local mode_y = y_start + (3 * row_h)
         s:element({ id = "cfg_mode_l", type = "label", rect = { unit = "px", x = label_x, y = mode_y + 4, w = 130, h = 18 }, props = { text = "Sequence Mode" }, style = { font_size = 10, color = "#94A3B8" } })
         
@@ -2334,16 +2328,14 @@ local function render_settings_view()
             end
         })
 
-        -- Occupancy Sensor Dropdown
+
         local occ_y = mode_y + row_h
         s:element({ id = "cfg_occ_l", type = "label", rect = { unit = "px", x = label_x, y = occ_y + 4, w = 130, h = 18 }, props = { text = "Occupancy Sensor" }, style = { font_size = 10, color = "#94A3B8" } })
         
-        local occ_filter = function(dev)
-            local ph = tonumber(dev and dev.prefab_hash) or 0
-            return (occupancy_sensor_prefabs or {})[ph] == true
-        end
-        local o_opts, o_cands = build_device_options(occ_filter)
-        local o_sel = selected_index_from_saved(o_cands, MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)
+        local occ_cached = cached_rac_dropdowns and cached_rac_dropdowns["occupancy"] or { options = { "Select", "No devices found" }, candidates = {} }
+        local o_opts = occ_cached.options
+        local o_cands = occ_cached.candidates
+        local o_sel = rac_selected_index(o_cands, MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)
         
         s:element({
             id = "cfg_occ_drop",
@@ -2355,11 +2347,14 @@ local function render_settings_view()
                 open = settings_dropdown_open["occupancy"],
             },
             on_toggle = function()
+                if cached_rac_dropdowns == nil then populate_rac_dropdown_cache() end
                 settings_dropdown_open["occupancy"] = settings_dropdown_open["occupancy"] == "true" and "false" or "true"
                 render()
             end,
             on_change = function(idx)
-                write_selected_device(tonumber(idx), o_cands, MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)
+                local cidx = tonumber(idx) or 0
+                local occ_c = cached_rac_dropdowns and cached_rac_dropdowns["occupancy"] or { candidates = {} }
+                rac_write_selected_device(cidx, occ_c.candidates, MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)
                 settings_dropdown_open["occupancy"] = "false"
                 render()
             end
@@ -2409,7 +2404,6 @@ function render()
 
     s:clear()
 
-    -- Background (full screen)
     s:element({
         id = "bg",
         type = "panel",
@@ -2423,7 +2417,6 @@ function render()
     
     checkbuttons()
 
-    -- Keep automation active on every tab, not only where specific widgets are rendered.
     get_hash_data()
     get_sensordata()
     check_warning()
@@ -2457,7 +2450,10 @@ function set_view(name)
     render()
 end
 
--- Initial render
+local saved_rt = tonumber(read(MEM_REFRESH_TICKS)) or 0
+LIVE_REFRESH_TICKS = (saved_rt > 0) and math.min(saved_rt, 120) or 8
+if saved_rt == 0 then write(MEM_REFRESH_TICKS, LIVE_REFRESH_TICKS) end
+populate_rac_dropdown_cache()
 log_action("RAC - Room Automation Control: Boot finished")
 set_view(view)
 
@@ -2466,11 +2462,10 @@ while true do
     tick = tick + 1
     elapsed = elapsed + 1
 
-    -- Automation logic run every tick
     run_light_automation()
 
-    -- render every 8 ticks
-    if tick % 8 == 0 then
+    -- render every LIVE_REFRESH_TICKS ticks
+    if tick % LIVE_REFRESH_TICKS == 0 then
         currenttime = util.clock_time()
         render()
     end
