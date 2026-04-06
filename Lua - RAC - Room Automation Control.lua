@@ -6,6 +6,7 @@
 -- easy setup through dropdowns to choose devices
 -- 30.03.2026 - added light version of LC - Light Control  
 -- 05.04.2026 - performance improvements
+-- 06.04.2026 - fixed bug in light sequencing mode
 
 local surfaces = {
     main = ss.ui.surface("main"),
@@ -935,27 +936,28 @@ local function get_configured_light_indices()
     return indices
 end
 
-local function shuffle(t)
-    local n = #t
-    while n > 1 do
-        local k = math.random(n)
-        t[n], t[k] = t[k], t[n]
-        n = n - 1
-    end
-    return t
-end
-
 local function generate_light_sequence(mode, indices)
-    if mode == 0 then 
-        return shuffle(indices)
-    elseif mode == 1 then 
-        table.sort(indices)
-        return indices
-    elseif mode == 2 then 
-        table.sort(indices, function(a, b) return a > b end)
-        return indices
+    mode = math.floor(tonumber(mode) or 0)
+    -- indices from get_configured_light_indices are always in ascending order (loop 1..20)
+    -- build a fresh copy so the original is never mutated
+    local temp = {}
+    for j = 1, #indices do temp[j] = indices[j] end
+
+    local seq = {}
+    if mode == 1 then
+        -- Ascending: input is already sorted ascending, just copy forwards
+        for j = 1, #temp do table.insert(seq, temp[j]) end
+    elseif mode == 2 then
+        -- Descending: copy backwards (avoids table.sort + comparator closure)
+        for j = #temp, 1, -1 do table.insert(seq, temp[j]) end
+    else
+        -- Random (mode == 0): table.remove at random position (same as LC script)
+        while #temp > 0 do
+            local k = math.floor(math.random() * #temp) + 1
+            table.insert(seq, table.remove(temp, k))
+        end
     end
-    return indices
+    return seq
 end
 
 local function set_light_index_state(idx, state)
@@ -2314,7 +2316,7 @@ local function render_settings_view()
             rect = { unit = "px", x = input_x, y = mode_y, w = 110, h = 20 },
             props = {
                 options = table.concat(mode_options, "|"),
-                selected = current_mode + 1,
+                selected = current_mode,
                 open = settings_dropdown_open["light_mode"] or "false",
             },
             on_toggle = function()
@@ -2322,7 +2324,7 @@ local function render_settings_view()
                 render()
             end,
             on_change = function(idx)
-                write(MEM_LIGHT_MODE, tonumber(idx) - 1)
+                write(MEM_LIGHT_MODE, tonumber(idx))
                 settings_dropdown_open["light_mode"] = "false"
                 render()
             end
